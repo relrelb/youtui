@@ -93,9 +93,9 @@ class AudioPlayer:
         self._terminate()
         self.elapsed = target
         if was_playing:
-            self.started_at = monotonic()
             self.paused = False
             self._spawn(target)
+            self.started_at = monotonic()
         else:
             self.started_at = None
             self.paused = True

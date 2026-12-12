@@ -1,0 +1,137 @@
+Screen {
+    background: $background;
+    color: $foreground;
+}
+
+#search-bar {
+    height: 3;
+    background: #121212;
+    border: tall #303030;
+}
+#search-bar:focus-within {
+    border: tall $primary;
+}
+
+#search-icon {
+    width: 3;
+    height: 1;
+    padding: 0 0 0 1;
+    background: #121212;
+    color: $secondary;
+}
+#search-icon.searching {
+    color: $primary;
+}
+
+#search-bar Input {
+    width: 1fr;
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: #121212;
+    color: $foreground;
+}
+#search-bar Input:focus {
+    background-tint: #000000 0%;
+}
+Input > .input--placeholder {
+    color: #717171;
+}
+Input > .input--cursor {
+    background: $foreground;
+    color: $background;
+}
+Input > .input--selection {
+    background: $primary 35%;
+    color: $foreground;
+}
+
+#main {
+    height: 1fr;
+}
+#results {
+    width: 2fr;
+    height: 1fr;
+    background: $background;
+}
+DataTable > .datatable--header {
+    background: $surface;
+    color: $secondary;
+    text-style: bold;
+}
+
+#playlist-panel {
+    width: 1fr;
+    height: 1fr;
+    display: none;
+    background: $surface;
+    border-left: solid #303030;
+}
+#playlist-panel.visible {
+    display: block;
+}
+#playlist-title {
+    height: 1;
+    padding: 0 1;
+    background: #212121;
+    color: $foreground;
+    text-style: bold;
+}
+#playlist {
+    height: 1fr;
+    background: $surface;
+}
+
+#status {
+    height: 1;
+    padding: 0 1;
+    color: $foreground;
+}
+
+#progress-row {
+    height: 1;
+    padding: 0 1;
+}
+#progress {
+    width: 1fr;
+}
+#progress Bar {
+    width: 1fr;
+}
+#progress Bar > .bar--bar,
+#progress Bar > .bar--complete,
+#progress Bar > .bar--indeterminate {
+    color: $primary;
+    background: $boost;
+}
+#progress:focus {
+    background: $panel;
+}
+#progress:focus Bar > .bar--bar,
+#progress:focus Bar > .bar--complete {
+    color: $error;
+    background: #555555;
+}
+#time {
+    width: auto;
+    margin-left: 1;
+    color: $secondary;
+}
+
+#controls {
+    height: 1;
+    align: center middle;
+}
+#controls Button {
+    min-width: 5;
+    margin: 0 1;
+    background: $panel;
+    color: $foreground;
+}
+#controls Button:hover {
+    background: $boost;
+}
+#controls Button:focus {
+    background: $primary;
+    text-style: bold;
+}

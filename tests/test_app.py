@@ -37,13 +37,7 @@ def _tracks(count: int = 3) -> list[Video]:
 
 
 @contextmanager
-def _mock_runtime(
-    results: list[Video],
-    *,
-    stream_title: str | None = None,
-    stream_duration: float | None = None,
-    clock: list[float] | None = None,
-):
+def _mock_player(clock: list[float] | None = None):
     procs: list[MagicMock] = []
     commands: list[list[str]] = []
 
@@ -55,6 +49,21 @@ def _mock_runtime(
         return proc
 
     now = clock if clock is not None else [100.0]
+    with (
+        patch("youtui.player.subprocess.Popen", side_effect=spawn),
+        patch("youtui.player.monotonic", side_effect=lambda: now[0]),
+    ):
+        yield procs, commands
+
+
+@contextmanager
+def _mock_runtime(
+    results: list[Video],
+    *,
+    stream_title: str | None = None,
+    stream_duration: float | None = None,
+    clock: list[float] | None = None,
+):
     stream = AudioStream(
         url="https://audio.example/stream.opus",
         title=stream_title,
@@ -63,8 +72,7 @@ def _mock_runtime(
     with (
         patch("youtui.app.search_youtube", return_value=results) as search_mock,
         patch("youtui.app.get_audio_stream", return_value=stream) as stream_mock,
-        patch("youtui.player.subprocess.Popen", side_effect=spawn),
-        patch("youtui.player.monotonic", side_effect=lambda: now[0]),
+        _mock_player(clock) as (procs, commands),
     ):
         yield procs, commands, search_mock, stream_mock
 
@@ -157,7 +165,7 @@ def test_playlist_operations() -> None:
     v1, v2, v3 = _tracks(3)
     pl = Playlist()
     assert not pl
-    assert pl.next_index() is None
+    assert pl.step(1) is None
 
     # Append prevents duplicates
     assert pl.append(v3)
@@ -172,11 +180,11 @@ def test_playlist_operations() -> None:
     assert [v.title for v in pl] == ["Track 2", "Track 3", "Track 1"]
     assert not pl.insert_next(v2)
 
-    # Stepping and next_index
+    # Stepping forward and backward
     assert pl.step(-1) is None
     assert pl.step(1) == 1
     pl.current_index = 1
-    assert pl.next_index() == 2
+    assert pl.step(1) == 2
 
     # Remove before playing shifts current_index; removing current clears it
     assert pl.remove(0)
@@ -189,21 +197,8 @@ def test_playlist_operations() -> None:
 
 
 def test_audio_player_lifecycle_and_seeking() -> None:
-    procs: list[MagicMock] = []
-    commands: list[list[str]] = []
     clock = [100.0]
-
-    def spawn(cmd: list[str], **_kwargs: object) -> MagicMock:
-        commands.append(cmd)
-        proc = MagicMock()
-        proc.poll.return_value = None
-        procs.append(proc)
-        return proc
-
-    with (
-        patch("youtui.player.subprocess.Popen", side_effect=spawn),
-        patch("youtui.player.monotonic", side_effect=lambda: clock[0]),
-    ):
+    with _mock_player(clock) as (procs, commands):
         player = AudioPlayer()
         assert player.seek(5.0) is None
         player.play("https://audio.example/a.opus", title="Song", duration=180)

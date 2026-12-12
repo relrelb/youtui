@@ -59,12 +59,6 @@ class Playlist:
                 self.current_index = None
         return True
 
-    def next_index(self) -> int | None:
-        if not self.items:
-            return None
-        target = 0 if self.current_index is None else self.current_index + 1
-        return target if target < len(self.items) else None
-
     def step(self, delta: int) -> int | None:
         if not self.items:
             return None

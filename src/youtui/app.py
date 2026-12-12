@@ -60,100 +60,30 @@ class SearchIcon(Static):
     def on_mount(self) -> None:
         self._frame = 0
         self.update(self.IDLE)
-        self.set_interval(0.1, self._tick)
+        self._timer = self.set_interval(0.1, self._tick, pause=True)
 
     def set_searching(self, active: bool) -> None:
         self.set_class(active, "searching")
         if active:
             self._frame = 0
             self.update(self.FRAMES[0])
+            self._timer.resume()
         else:
+            self._timer.pause()
             self.update(self.IDLE)
 
     def on_click(self) -> None:
         self.app.query_one(Input).focus()
 
     def _tick(self) -> None:
-        if self.has_class("searching"):
-            self._frame = (self._frame + 1) % len(self.FRAMES)
-            self.update(self.FRAMES[self._frame])
+        self._frame = (self._frame + 1) % len(self.FRAMES)
+        self.update(self.FRAMES[self._frame])
 
 
 class YouTuiApp(App[None], inherit_bindings=False):
     TITLE = "youtui"
     ENABLE_COMMAND_PALETTE = False
-    CSS = """
-    Screen { background: $background; color: $foreground; }
-    #search-bar { height: 3; background: #121212; border: tall #303030; }
-    #search-bar:focus-within { border: tall $primary; }
-    #search-icon {
-        width: 3;
-        height: 1;
-        padding: 0 0 0 1;
-        background: #121212;
-        color: $secondary;
-    }
-    #search-icon.searching { color: $primary; }
-    #search-bar Input {
-        width: 1fr;
-        height: 1;
-        border: none;
-        padding: 0 1;
-        background: #121212;
-        color: $foreground;
-    }
-    #search-bar Input:focus { background-tint: #000000 0%; }
-    Input > .input--placeholder { color: #717171; }
-    Input > .input--cursor { background: $foreground; color: $background; }
-    Input > .input--selection { background: $primary 35%; color: $foreground; }
-    #main { height: 1fr; }
-    #results { width: 2fr; height: 1fr; background: $background; }
-    DataTable > .datatable--header {
-        background: $surface;
-        color: $secondary;
-        text-style: bold;
-    }
-    #playlist-panel {
-        width: 1fr;
-        height: 1fr;
-        display: none;
-        background: $surface;
-        border-left: solid #303030;
-    }
-    #playlist-panel.visible { display: block; }
-    #playlist-title {
-        height: 1;
-        padding: 0 1;
-        background: #212121;
-        color: $foreground;
-        text-style: bold;
-    }
-    #playlist { height: 1fr; background: $surface; }
-    #status { height: 1; padding: 0 1; color: $foreground; }
-    #progress-row { height: 1; padding: 0 1; }
-    #progress { width: 1fr; }
-    #progress Bar { width: 1fr; }
-    #progress Bar > .bar--bar,
-    #progress Bar > .bar--complete,
-    #progress Bar > .bar--indeterminate { color: $primary; background: $boost; }
-    #progress:focus { background: $panel; }
-    #progress:focus Bar > .bar--bar,
-    #progress:focus Bar > .bar--complete { color: $error; background: #555555; }
-    #time { width: auto; margin-left: 1; color: $secondary; }
-    #controls { height: 1; align: center middle; }
-    #controls Button {
-        min-width: 5;
-        margin: 0 1;
-        background: $panel;
-        color: $foreground;
-    }
-    #controls Button:hover { background: $boost; }
-    #controls Button:focus {
-        background: $primary;
-        color: $foreground;
-        text-style: bold;
-    }
-    """
+    CSS_PATH = "styles.tcss"
     BINDINGS: ClassVar[list[Binding | tuple[str, str, str]]] = [
         ("/", "focus_search", "Search"),
         ("space", "toggle_pause", "Play/Pause"),
@@ -462,9 +392,13 @@ class YouTuiApp(App[None], inherit_bindings=False):
                 duration=duration,
             )
         except Exception as err:
+            self.query_one("#pause", Button).label = "▶"
             self._set_status(f"Error: {err}")
             return
 
+        self.current_video = Video(
+            url=video.url, title=title, channel=video.channel, duration=duration
+        )
         self._render_progress(0.0, duration)
         self._set_play_state(playing=True)
 
@@ -481,7 +415,7 @@ class YouTuiApp(App[None], inherit_bindings=False):
         if not self.player.has_process:
             return
         if self.player.is_finished:
-            if (next_index := self.playlist.next_index()) is not None:
+            if (next_index := self.playlist.step(1)) is not None:
                 self._play_playlist(next_index)
                 return
             elapsed = self.player.finish()
