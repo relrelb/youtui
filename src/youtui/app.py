@@ -1,195 +1,191 @@
-"""Textual TUI application for searching YouTube and playing audio."""
+"""Minimal YouTube audio TUI."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import subprocess
 
+import yt_dlp
 from textual import work
 from textual.app import App, ComposeResult
-from textual.binding import Binding
-from textual.widgets import DataTable, Footer, Header, Input, Static
+from textual.widgets import DataTable, Footer, Input, Static
 from textual.worker import get_current_worker
 
-from youtui.player import AudioPlayer
-from youtui.youtube import (
-    AudioStream,
-    VideoResult,
-    extract_audio_stream,
-    format_duration,
-    search_videos,
-)
 
-SearchFn = Callable[[str], list[VideoResult]]
-ExtractFn = Callable[[str], AudioStream]
+def format_duration(seconds: int | float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "--"
+    mins, secs = divmod(int(seconds), 60)
+    hours, mins = divmod(mins, 60)
+    return f"{hours}:{mins:02d}:{secs:02d}" if hours else f"{mins:02d}:{secs:02d}"
+
+
+def search_youtube(query: str, limit: int = 10) -> list[dict]:
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist"}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False) or {}
+
+    results = []
+    for entry in info.get("entries") or []:
+        if not entry or not entry.get("id"):
+            continue
+        results.append(
+            {
+                "title": entry.get("title") or "Untitled",
+                "channel": entry.get("channel") or entry.get("uploader") or "Unknown",
+                "duration": entry.get("duration"),
+                "url": f"https://www.youtube.com/watch?v={entry['id']}",
+            }
+        )
+    return results
+
+
+def get_audio_stream(url: str) -> tuple[str, dict[str, str]]:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "format": "bestaudio/best",
+        "noplaylist": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+
+    stream_url = info.get("url") or (info.get("requested_formats") or [{}])[0].get("url")
+    if not stream_url:
+        raise RuntimeError("No playable audio stream found")
+    return stream_url, info.get("http_headers") or {}
 
 
 class YouTuiApp(App[None]):
-    """Minimal YouTube audio TUI."""
-
-    TITLE = "youtui"
-    SUB_TITLE = "YouTube Audio TUI"
-
     CSS = """
-    Screen {
-        layout: vertical;
-    }
-
-    #search-input {
-        margin: 1 1 0 1;
-    }
-
-    #results {
-        height: 1fr;
-        margin: 1 1 0 1;
-    }
-
-    #status {
-        height: auto;
-        padding: 0 2;
-        margin: 1 1 0 1;
-        background: $panel;
-        color: $text;
-    }
+    #results { height: 1fr; }
+    #status { height: 1; padding: 0 1; }
     """
-
     BINDINGS = [
-        Binding("/", "focus_search", "Search"),
-        Binding("escape", "focus_results", "Results", show=False),
-        Binding("s", "stop_audio", "Stop"),
-        Binding("q", "quit", "Quit"),
+        ("/", "focus_search", "Search"),
+        ("s", "stop", "Stop"),
+        ("q", "quit", "Quit"),
     ]
 
-    def __init__(
-        self,
-        *,
-        player: AudioPlayer | None = None,
-        search_fn: SearchFn = search_videos,
-        extract_fn: ExtractFn = extract_audio_stream,
-    ) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.player = player or AudioPlayer()
-        self._search_fn = search_fn
-        self._extract_fn = extract_fn
-        self._results: list[VideoResult] = []
-        self._play_request_id = 0
+        self.results: list[dict] = []
+        self.player: subprocess.Popen[bytes] | None = None
 
     def compose(self) -> ComposeResult:
-        yield Header()
-        yield Input(placeholder="Search YouTube...", id="search-input")
+        yield Input(placeholder="Search YouTube...", id="search")
         yield DataTable(id="results", cursor_type="row")
-        yield Static("Ready — type a search query and press Enter", id="status")
+        yield Static("Type a search and press Enter", id="status")
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one("#results", DataTable)
         table.add_columns("Title", "Channel", "Duration")
-        self.query_one("#search-input", Input).focus()
-        self.set_interval(0.5, self._check_playback)
+        self.query_one("#search", Input).focus()
 
     def on_unmount(self) -> None:
-        self._play_request_id += 1
-        self.player.stop()
+        self.workers.cancel_group(self, "play")
+        self._stop_player()
 
     def action_focus_search(self) -> None:
-        self.query_one("#search-input", Input).focus()
+        search = self.query_one("#search", Input)
+        search.focus()
+        search.action_select_all()
 
-    def action_focus_results(self) -> None:
-        self.query_one("#results", DataTable).focus()
-
-    def action_stop_audio(self) -> None:
-        self._play_request_id += 1
-        was_playing = self.player.is_playing
-        self.player.stop()
-        self._set_status("Stopped" if was_playing else "Nothing is playing")
+    def action_stop(self) -> None:
+        self.workers.cancel_group(self, "play")
+        self._stop_player()
+        self._set_status("Stopped")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id != "search-input":
-            return
         query = event.value.strip()
         if not query:
-            self._set_status("Enter a search query first")
             return
-        self._set_status(f"Searching for '{query}'...")
+        self._set_status(f"Searching: {query}...")
         self._run_search(query)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if event.data_table.id != "results":
-            return
-        index = event.cursor_row
-        if index < 0 or index >= len(self._results):
-            return
-        video = self._results[index]
-        self._play_request_id += 1
-        request_id = self._play_request_id
-        self.player.stop()
-        self._set_status(f"Loading audio: {video.title}...")
-        self._run_play(video, request_id)
+        video = self.results[event.cursor_row]
+        self._stop_player()
+        self._set_status(f"Loading: {video['title']}...")
+        self._run_play(video)
 
     @work(thread=True, exclusive=True, group="search")
     def _run_search(self, query: str) -> None:
         worker = get_current_worker()
         try:
-            results = self._search_fn(query)
-        except Exception as exc:
+            results = search_youtube(query)
+        except Exception as err:
             if not worker.is_cancelled:
-                self.call_from_thread(self._set_status, f"Search error: {exc}")
+                self.call_from_thread(self._set_status, f"Error: {err}")
             return
-
         if not worker.is_cancelled:
-            self.call_from_thread(self._apply_search_results, query, results)
+            self.call_from_thread(self._show_results, results)
 
     @work(thread=True, exclusive=True, group="play")
-    def _run_play(self, video: VideoResult, request_id: int) -> None:
+    def _run_play(self, video: dict) -> None:
         worker = get_current_worker()
         try:
-            stream = self._extract_fn(video.url)
-            if worker.is_cancelled or request_id != self._play_request_id:
-                return
-            self.player.play(stream)
-        except Exception as exc:
-            if not worker.is_cancelled and request_id == self._play_request_id:
-                self.call_from_thread(self._set_status, f"Playback error: {exc}")
+            stream_url, headers = get_audio_stream(video["url"])
+        except Exception as err:
+            if not worker.is_cancelled:
+                self.call_from_thread(self._set_status, f"Error: {err}")
             return
+        if not worker.is_cancelled:
+            self.call_from_thread(
+                self._start_player, stream_url, headers, video["title"]
+            )
 
-        if not worker.is_cancelled and request_id == self._play_request_id:
-            self.call_from_thread(self._set_status, f"Playing: {stream.title}")
-
-    def _apply_search_results(self, query: str, results: list[VideoResult]) -> None:
-        self._results = results
+    def _show_results(self, results: list[dict]) -> None:
+        self.results = results
         table = self.query_one("#results", DataTable)
         table.clear()
-        for idx, video in enumerate(results):
+        for video in results:
             table.add_row(
-                video.title,
-                video.channel,
-                format_duration(video.duration),
-                key=str(idx),
+                video["title"],
+                video["channel"],
+                format_duration(video["duration"]),
             )
-
         if results:
-            self._set_status(
-                f"Found {len(results)} results for '{query}' — press Enter to play"
-            )
             table.focus()
+            self._set_status(f"{len(results)} results — Enter to play")
         else:
-            self._set_status(f"No results found for '{query}'")
+            self._set_status("No results")
 
-    def _check_playback(self) -> None:
-        finished = self.player.poll_finished()
-        if finished is None:
+    def _start_player(
+        self, stream_url: str, headers: dict[str, str], title: str
+    ) -> None:
+        self._stop_player()
+        cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]
+        if headers:
+            header_str = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+            cmd += ["-headers", header_str]
+        cmd.append(stream_url)
+        try:
+            self.player = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as err:
+            self._set_status(f"Error: {err}")
             return
-        title, error = finished
-        if error:
-            self._set_status(f"Playback error: {error}")
-        else:
-            self._set_status(f"Finished: {title}")
+        self._set_status(f"Playing: {title}")
 
-    def _set_status(self, message: str) -> None:
-        self.query_one("#status", Static).update(message)
+    def _stop_player(self) -> None:
+        if self.player and self.player.poll() is None:
+            self.player.terminate()
+            try:
+                self.player.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.player.kill()
+        self.player = None
+
+    def _set_status(self, text: str) -> None:
+        self.query_one("#status", Static).update(text)
 
 
 def main() -> None:
-    """CLI entrypoint for youtui."""
     YouTuiApp().run()
 
 

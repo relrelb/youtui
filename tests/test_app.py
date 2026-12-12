@@ -1,106 +1,97 @@
-"""End-to-end Textual UI tests for YouTuiApp."""
+"""Minimal tests for youtui."""
 
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import MagicMock, patch
 
 from textual.widgets import DataTable, Static
 
-from youtui.app import YouTuiApp
-from youtui.youtube import AudioStream, VideoResult
+from youtui.app import YouTuiApp, format_duration, get_audio_stream, search_youtube
 
 
-class FakePlayer:
-    """In-memory stand-in for AudioPlayer."""
-
-    def __init__(self) -> None:
-        self.played: list[AudioStream] = []
-        self.stop_calls = 0
-        self._playing = False
-        self._title: str | None = None
-
-    @property
-    def is_playing(self) -> bool:
-        return self._playing
-
-    @property
-    def current_title(self) -> str | None:
-        return self._title
-
-    def play(self, stream: AudioStream) -> None:
-        self.played.append(stream)
-        self._playing = True
-        self._title = stream.title
-
-    def stop(self) -> None:
-        self.stop_calls += 1
-        self._playing = False
-        self._title = None
-
-    def poll_finished(self) -> tuple[str, str | None] | None:
-        return None
+def test_format_duration() -> None:
+    assert format_duration(None) == "--"
+    assert format_duration(0) == "00:00"
+    assert format_duration(125) == "02:05"
+    assert format_duration(3661) == "1:01:01"
 
 
-def test_search_select_play_and_stop_flow() -> None:
-    sample_results = [
-        VideoResult(
-            video_id="vid1",
-            title="Synthwave Mix",
-            channel="RetroFM",
-            duration=180,
-            url="https://www.youtube.com/watch?v=vid1",
-        ),
-        VideoResult(
-            video_id="vid2",
-            title="Ambient Study",
-            channel="QuietSpace",
-            duration=3660,
-            url="https://www.youtube.com/watch?v=vid2",
-        ),
+def test_search_and_audio_extraction() -> None:
+    ydl = MagicMock()
+    ydl.__enter__.return_value = ydl
+    ydl.extract_info.return_value = {
+        "entries": [
+            {"id": "abc", "title": "Song", "channel": "Artist", "duration": 90},
+            {"title": "Missing ID"},
+        ]
+    }
+    with patch("youtui.app.yt_dlp.YoutubeDL", return_value=ydl):
+        results = search_youtube("lofi", limit=5)
+
+    assert results == [
+        {
+            "title": "Song",
+            "channel": "Artist",
+            "duration": 90,
+            "url": "https://www.youtube.com/watch?v=abc",
+        }
     ]
-    fake_player = FakePlayer()
 
-    def fake_search(query: str) -> list[VideoResult]:
-        assert query == "synthwave"
-        return sample_results
+    ydl.extract_info.return_value = {
+        "url": "https://audio.example/stream.opus",
+        "http_headers": {"User-Agent": "Test"},
+    }
+    with patch("youtui.app.yt_dlp.YoutubeDL", return_value=ydl):
+        assert get_audio_stream("https://www.youtube.com/watch?v=abc") == (
+            "https://audio.example/stream.opus",
+            {"User-Agent": "Test"},
+        )
 
-    def fake_extract(url: str) -> AudioStream:
-        assert url == "https://www.youtube.com/watch?v=vid1"
-        return AudioStream(url="https://audio.example/vid1.opus", title="Synthwave Mix")
+
+def test_tui_search_play_and_stop() -> None:
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    sample = [
+        {
+            "title": "Synthwave",
+            "channel": "RetroFM",
+            "duration": 180,
+            "url": "https://www.youtube.com/watch?v=vid1",
+        }
+    ]
 
     async def scenario() -> None:
-        app = YouTuiApp(
-            player=fake_player,  # type: ignore[arg-type]
-            search_fn=fake_search,
-            extract_fn=fake_extract,
-        )
-        async with app.run_test() as pilot:
-            # Type search query and submit
-            await pilot.press(*"synthwave", "enter")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+        with (
+            patch("youtui.app.search_youtube", return_value=sample),
+            patch(
+                "youtui.app.get_audio_stream",
+                return_value=("https://audio.example/vid1.opus", {}),
+            ),
+            patch("youtui.app.subprocess.Popen", return_value=fake_proc) as popen,
+        ):
+            app = YouTuiApp()
+            async with app.run_test() as pilot:
+                await pilot.press(*"synth", "enter")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
 
-            table = app.query_one("#results", DataTable)
-            assert table.row_count == 2
-            assert table.get_row_at(0) == ["Synthwave Mix", "RetroFM", "03:00"]
-            assert table.get_row_at(1) == ["Ambient Study", "QuietSpace", "1:01:00"]
+                table = app.query_one("#results", DataTable)
+                assert table.get_row_at(0) == ["Synthwave", "RetroFM", "03:00"]
 
-            # Press Enter on the highlighted first result to play audio
-            await pilot.press("enter")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
 
-            assert len(fake_player.played) == 1
-            assert fake_player.played[0].title == "Synthwave Mix"
-            status_text = str(app.query_one("#status", Static).render())
-            assert "Playing: Synthwave Mix" in status_text
+                popen.assert_called_once()
+                assert "Playing: Synthwave" in str(
+                    app.query_one("#status", Static).render()
+                )
 
-            # Press 's' to stop playback
-            await pilot.press("s")
-            await pilot.pause()
+                await pilot.press("s")
+                await pilot.pause()
 
-            assert fake_player.is_playing is False
-            status_text = str(app.query_one("#status", Static).render())
-            assert "Stopped" in status_text
+                fake_proc.terminate.assert_called_once()
+                assert "Stopped" in str(app.query_one("#status", Static).render())
 
     asyncio.run(scenario())
