@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
 import signal
 import threading
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+import pytest
 from textual.widgets import Button, DataTable, Input, ProgressBar, Static
 
 from youtui.app import YouTuiApp, main
@@ -199,11 +200,14 @@ def test_main_parses_cli_args() -> None:
         app_cls.assert_called_with(None)
         app_cls.return_value.run.assert_called_once()
 
-        main(["lofi", "hip", "hop"])
+        main(["lofi hip hop"])
         app_cls.assert_called_with("lofi hip hop")
 
         main(["https://youtu.be/vid1"])
         app_cls.assert_called_with("https://youtu.be/vid1")
+
+        with pytest.raises(SystemExit):
+            main(["lofi", "hip", "hop"])
 
 
 # --- TUI integration tests ---
@@ -231,9 +235,10 @@ def test_search_box_icon_spinner_and_theme() -> None:
                 assert app.theme == "youtube"
                 assert app.current_theme.background == "#0f0f0f"
                 assert app.current_theme.primary == "#ff0033"
-                assert bar.styles.border_top[1].hex.lower() == app.theme_variables[
-                    "primary"
-                ].lower()
+                assert (
+                    bar.styles.border_top[1].hex.lower()
+                    == app.theme_variables["primary"].lower()
+                )
                 assert bar.content_region.contains_region(icon.region)
                 assert bar.content_region.contains_region(search.region)
                 assert icon.region.right == search.region.x
@@ -382,7 +387,7 @@ def test_playback_controls_spacebar_seeking_and_exit() -> None:
                 await pilot.pause()
                 assert "Playing: Track 1" in _status(app)
 
-                # Spacebar in search input does not pause playback; Ctrl+C exits from input
+                # Spacebar in search input stays text; Ctrl+C exits from input
                 await pilot.press("up", "up", "up", "end", "space")
                 await pilot.pause()
                 assert app.focused is search
@@ -437,7 +442,7 @@ def test_arrow_navigation() -> None:
                 await pilot.pause()
                 assert app.focused is results
 
-                # Vertical traversal: results -> progress -> controls buttons -> back to input
+                # Vertical traversal: results -> progress -> buttons -> input
                 await pilot.press("down", "down")
                 await pilot.pause()
                 assert app.focused is progress
@@ -508,7 +513,7 @@ def test_playlist_queue_play_next_dedup_delete_and_auto_advance() -> None:
                 assert "Playing: Track 2" in _status(app)
                 assert playlist.get_row_at(0)[0] == ">"
 
-                # Play-next on Track 1 inserts after Track 2; play-next on Track 3 moves it without duplicating
+                # Play-next inserts Track 1 after Track 2, then moves Track 3 next
                 await pilot.press("up", "n", "down", "down", "n")
                 await pilot.pause()
                 assert _playlist_titles(playlist) == ["Track 2", "Track 3", "Track 1"]

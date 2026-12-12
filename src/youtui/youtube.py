@@ -57,7 +57,9 @@ def get_audio_stream(url: str) -> dict:
     opts = {**YDL_OPTS, "format": "bestaudio/best", "noplaylist": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False) or {}
-    stream_url = info.get("url") or (info.get("requested_formats") or [{}])[0].get("url")
+    stream_url = info.get("url") or (info.get("requested_formats") or [{}])[0].get(
+        "url"
+    )
     if not stream_url:
         raise RuntimeError("No playable audio stream found")
     return {

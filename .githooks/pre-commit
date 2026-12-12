@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mapfile -t staged_py < <(git diff --cached --name-only --diff-filter=ACM -- '*.py')
+if [ "${#staged_py[@]}" -eq 0 ]; then
+    exit 0
+fi
+
+uv run ruff check -- "${staged_py[@]}"
+uv run ruff format --check -- "${staged_py[@]}"

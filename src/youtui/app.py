@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from typing import ClassVar
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -144,9 +145,13 @@ class YouTuiApp(App[None], inherit_bindings=False):
         color: $foreground;
     }
     #controls Button:hover { background: $boost; }
-    #controls Button:focus { background: $primary; color: $foreground; text-style: bold; }
+    #controls Button:focus {
+        background: $primary;
+        color: $foreground;
+        text-style: bold;
+    }
     """
-    BINDINGS = [
+    BINDINGS: ClassVar[list[Binding | tuple[str, str, str]]] = [
         ("/", "focus_search", "Search"),
         ("space", "toggle_pause", "Play/Pause"),
         ("a", "queue_end", "Queue"),
@@ -188,7 +193,9 @@ class YouTuiApp(App[None], inherit_bindings=False):
     def on_mount(self) -> None:
         self.register_theme(YOUTUBE_THEME)
         self.theme = "youtube"
-        self.query_one("#results", DataTable).add_columns("Title", "Channel", "Duration")
+        self.query_one("#results", DataTable).add_columns(
+            "Title", "Channel", "Duration"
+        )
         self.query_one("#playlist", DataTable).add_columns("", "Title", "Duration")
         self.query_one("#progress", ProgressBar).can_focus = True
         search = self.query_one(Input)
@@ -386,15 +393,20 @@ class YouTuiApp(App[None], inherit_bindings=False):
 
     def _step_track(self, delta: int) -> None:
         if self.playlist:
-            items, current, play = self.playlist, self.playlist_index, self._play_playlist
+            items, current, play = (
+                self.playlist,
+                self.playlist_index,
+                self._play_playlist,
+            )
         else:
             items, current, play = self.results, self.results_index, self._play_result
         if not items:
             return
         if current is None:
-            target = 0 if delta > 0 else -1
-        else:
-            target = current + delta
+            if delta > 0:
+                play(0)
+            return
+        target = current + delta
         if 0 <= target < len(items):
             play(target)
 
@@ -526,9 +538,9 @@ def main(argv: list[str] | None = None) -> None:
         prog="youtui",
         description="Minimal YouTube audio TUI.",
     )
-    parser.add_argument("query", nargs="*", help="Search term or YouTube video URL")
+    parser.add_argument("query", nargs="?", help="Search term or YouTube video URL")
     args = parser.parse_args(argv)
-    initial = " ".join(args.query).strip() or None
+    initial = args.query.strip() or None if args.query else None
     YouTuiApp(initial).run()
 
 

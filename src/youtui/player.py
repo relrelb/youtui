@@ -90,9 +90,7 @@ class AudioPlayer:
         return target
 
     def finish(self) -> float:
-        self.elapsed = (
-            float(self.duration) if self.duration else self.current_elapsed()
-        )
+        self.elapsed = float(self.duration) if self.duration else self.current_elapsed()
         self.process = None
         self.started_at = None
         self.paused = False
