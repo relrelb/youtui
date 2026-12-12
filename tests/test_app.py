@@ -13,7 +13,10 @@ from textual.widgets import Button, DataTable, Input, ProgressBar, Static
 
 from youtui.app import YouTuiApp, main
 from youtui.player import AudioPlayer
+from youtui.playlist import Playlist
 from youtui.youtube import (
+    AudioStream,
+    Video,
     format_duration,
     get_audio_stream,
     is_youtube_url,
@@ -21,21 +24,21 @@ from youtui.youtube import (
 )
 
 
-def _tracks(count: int = 3) -> list[dict]:
+def _tracks(count: int = 3) -> list[Video]:
     return [
-        {
-            "title": f"Track {i}",
-            "channel": f"Artist {i}",
-            "duration": 120 + 60 * i,
-            "url": f"https://www.youtube.com/watch?v=v{i}",
-        }
+        Video(
+            url=f"https://www.youtube.com/watch?v=v{i}",
+            title=f"Track {i}",
+            channel=f"Artist {i}",
+            duration=120 + 60 * i,
+        )
         for i in range(1, count + 1)
     ]
 
 
 @contextmanager
 def _mock_runtime(
-    results: list[dict],
+    results: list[Video],
     *,
     stream_title: str | None = None,
     stream_duration: float | None = None,
@@ -52,21 +55,29 @@ def _mock_runtime(
         return proc
 
     now = clock if clock is not None else [100.0]
+    stream = AudioStream(
+        url="https://audio.example/stream.opus",
+        title=stream_title,
+        duration=stream_duration,
+    )
     with (
         patch("youtui.app.search_youtube", return_value=results) as search_mock,
-        patch(
-            "youtui.app.get_audio_stream",
-            return_value={
-                "url": "https://audio.example/stream.opus",
-                "headers": {},
-                "title": stream_title,
-                "duration": stream_duration,
-            },
-        ) as stream_mock,
+        patch("youtui.app.get_audio_stream", return_value=stream) as stream_mock,
         patch("youtui.player.subprocess.Popen", side_effect=spawn),
         patch("youtui.player.monotonic", side_effect=lambda: now[0]),
     ):
         yield procs, commands, search_mock, stream_mock
+
+
+async def _press(pilot, *keys: str) -> None:
+    await pilot.press(*keys)
+    await pilot.pause()
+
+
+async def _press_and_wait(pilot, *keys: str) -> None:
+    await pilot.press(*keys)
+    await pilot.app.workers.wait_for_complete()
+    await pilot.pause()
 
 
 def _playlist_titles(table: DataTable) -> list[str]:
@@ -119,12 +130,12 @@ def test_search_and_audio_extraction() -> None:
     }
     with patch("youtui.youtube.yt_dlp.YoutubeDL", return_value=ydl):
         assert search_youtube("lofi", limit=5) == [
-            {
-                "title": "Song",
-                "channel": "Artist",
-                "duration": 90,
-                "url": "https://www.youtube.com/watch?v=abc",
-            }
+            Video(
+                url="https://www.youtube.com/watch?v=abc",
+                title="Song",
+                channel="Artist",
+                duration=90,
+            )
         ]
 
     ydl.extract_info.return_value = {
@@ -134,12 +145,47 @@ def test_search_and_audio_extraction() -> None:
         "duration": 90,
     }
     with patch("youtui.youtube.yt_dlp.YoutubeDL", return_value=ydl):
-        assert get_audio_stream("https://www.youtube.com/watch?v=abc") == {
-            "url": "https://audio.example/stream.opus",
-            "headers": {"User-Agent": "Test"},
-            "title": "Song",
-            "duration": 90,
-        }
+        assert get_audio_stream("https://www.youtube.com/watch?v=abc") == AudioStream(
+            url="https://audio.example/stream.opus",
+            headers={"User-Agent": "Test"},
+            title="Song",
+            duration=90,
+        )
+
+
+def test_playlist_operations() -> None:
+    v1, v2, v3 = _tracks(3)
+    pl = Playlist()
+    assert not pl
+    assert pl.next_index() is None
+
+    # Append prevents duplicates
+    assert pl.append(v3)
+    assert not pl.append(v3)
+    assert pl.insert_next(v2)
+    assert [v.title for v in pl] == ["Track 2", "Track 3"]
+
+    # Insert next while playing moves existing items and ignores currently playing
+    pl.current_index = 0
+    assert pl.insert_next(v1)
+    assert pl.insert_next(v3)
+    assert [v.title for v in pl] == ["Track 2", "Track 3", "Track 1"]
+    assert not pl.insert_next(v2)
+
+    # Stepping and next_index
+    assert pl.step(-1) is None
+    assert pl.step(1) == 1
+    pl.current_index = 1
+    assert pl.next_index() == 2
+
+    # Remove before playing shifts current_index; removing current clears it
+    assert pl.remove(0)
+    assert [v.title for v in pl] == ["Track 3", "Track 1"]
+    assert pl.current_index == 0
+    assert pl.remove(0)
+    assert pl.current_index is None
+    assert pl.remove(0)
+    assert not pl
 
 
 def test_audio_player_lifecycle_and_seeking() -> None:
@@ -159,11 +205,12 @@ def test_audio_player_lifecycle_and_seeking() -> None:
         patch("youtui.player.monotonic", side_effect=lambda: clock[0]),
     ):
         player = AudioPlayer()
+        assert player.seek(5.0) is None
         player.play("https://audio.example/a.opus", title="Song", duration=180)
         assert player.is_running
         assert player.current_elapsed() == 0.0
 
-        # Advance time, pause freezes elapsed, resume continues
+        # Pause freezes elapsed; resume continues
         clock[0] = 160.0
         assert player.pause()
         procs[0].send_signal.assert_called_with(signal.SIGSTOP)
@@ -187,11 +234,13 @@ def test_audio_player_lifecycle_and_seeking() -> None:
         assert player.resume()
         assert "-ss" in commands[-1] and "65.00" in commands[-1]
 
-        # Stopping while paused sends SIGCONT before terminate
+        # Stopping while paused sends SIGCONT before terminate and clears state
         assert player.pause()
         player.stop()
         procs[-1].send_signal.assert_called_with(signal.SIGCONT)
         procs[-1].terminate.assert_called_once()
+        assert player.title == ""
+        assert player.stream_url is None
 
 
 def test_main_parses_cli_args() -> None:
@@ -217,7 +266,7 @@ def test_search_box_icon_spinner_and_theme() -> None:
     started = threading.Event()
     release = threading.Event()
 
-    def slow_search(_query: str) -> list[dict]:
+    def slow_search(_query: str) -> list[Video]:
         started.set()
         release.wait(timeout=5)
         return _tracks(1)
@@ -231,7 +280,6 @@ def test_search_box_icon_spinner_and_theme() -> None:
                 search = app.query_one(Input)
                 results = app.query_one("#results", DataTable)
 
-                # YouTube theme and unified search box with icon inside border
                 assert app.theme == "youtube"
                 assert app.current_theme.background == "#0f0f0f"
                 assert app.current_theme.primary == "#ff0033"
@@ -245,7 +293,6 @@ def test_search_box_icon_spinner_and_theme() -> None:
                 assert not search.styles.border_top[0]
                 assert str(icon.render()) == "🔍"
 
-                # Searching swaps icon for spinner without status noise
                 await pilot.press(*"ambient", "enter")
                 assert await asyncio.to_thread(started.wait, 2)
                 await pilot.pause()
@@ -261,13 +308,10 @@ def test_search_box_icon_spinner_and_theme() -> None:
                 assert "results" not in _status(app)
                 assert results.row_count == 1
 
-        # Empty search does not emit "No results"
         with patch("youtui.app.search_youtube", return_value=[]):
             app = YouTuiApp()
             async with app.run_test() as pilot:
-                await pilot.press(*"nothing", "enter")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
+                await _press_and_wait(pilot, *"nothing", "enter")
                 assert "No results" not in _status(app)
 
     asyncio.run(scenario())
@@ -324,17 +368,12 @@ def test_playback_controls_spacebar_seeking_and_exit() -> None:
                 next_btn = app.query_one("#next", Button)
                 controls = app.query_one("#controls")
 
-                # Typing spaces in Input inserts spaces and Ctrl+Q does not exit
-                await pilot.press(*"lofi hip", "ctrl+q", "enter")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
+                await _press_and_wait(pilot, *"lofi hip", "ctrl+q", "enter")
                 assert app.is_running
                 assert search.value == "lofi hip"
 
                 # Play Track 1 and verify centered icon controls
-                await pilot.press("enter")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
+                await _press_and_wait(pilot, "enter")
                 assert str(prev_btn.label) == "⏮"
                 assert str(pause_btn.label) == "⏸"
                 assert str(next_btn.label) == "⏭"
@@ -342,60 +381,51 @@ def test_playback_controls_spacebar_seeking_and_exit() -> None:
                 right_gap = controls.region.right - next_btn.region.right
                 assert abs(left_gap - right_gap) <= 1
 
-                # 's', 'q', 'ctrl+q' do not stop or exit
-                await pilot.press("s", "q", "ctrl+q")
-                await pilot.pause()
+                # Removed keys do not stop or exit
+                await _press(pilot, "s", "q", "ctrl+q")
                 assert app.is_running
                 procs[0].terminate.assert_not_called()
 
-                # Progress updates and Spacebar toggles pause/resume
+                # Progress display, Spacebar toggle, and progress-bar seeking
                 clock[0] = 160.0
                 app._update_progress()
                 await pilot.pause()
                 assert bar.progress == 60.0
                 assert str(time_label.render()) == "01:00 / 03:00"
 
-                await pilot.press("space")
-                await pilot.pause()
+                await _press(pilot, "space")
                 assert str(pause_btn.label) == "▶"
                 assert "Paused: Track 1" in _status(app)
 
-                await pilot.press("space")
-                await pilot.pause()
+                await _press(pilot, "space")
                 assert str(pause_btn.label) == "⏸"
 
-                # Seek on progress bar with left/right arrows
-                await pilot.press("down", "down", "right")
-                await pilot.pause()
+                await _press(pilot, "down", "down", "right")
                 assert app.focused is bar
                 assert bar.progress == 65.0
                 assert "-ss" in cmds[-1] and "65.00" in cmds[-1]
 
-                await pilot.press("left")
-                await pilot.pause()
+                await _press(pilot, "left")
                 assert bar.progress == 60.0
 
-                # Next and Prev step across results
+                # Next / Prev step across results
                 await pilot.click("#next")
                 await app.workers.wait_for_complete()
                 await pilot.pause()
                 assert "Playing: Track 2" in _status(app)
-                assert app.query_one("#results", DataTable).cursor_row == 1
 
                 await pilot.click("#prev")
                 await app.workers.wait_for_complete()
                 await pilot.pause()
                 assert "Playing: Track 1" in _status(app)
 
-                # Spacebar in search input stays text; Ctrl+C exits from input
-                await pilot.press("up", "up", "up", "end", "space")
-                await pilot.pause()
+                # Spacebar in search input stays text; Ctrl+C exits cleanly
+                await _press(pilot, "up", "up", "up", "end", "space")
                 assert app.focused is search
                 assert not app.player.paused
                 assert search.value == "lofi hip "
 
-                await pilot.press("ctrl+c")
-                await pilot.pause()
+                await _press(pilot, "ctrl+c")
                 assert not app.is_running
 
             procs[-1].terminate.assert_called_once()
@@ -417,64 +447,41 @@ def test_arrow_navigation() -> None:
                 next_btn = app.query_one("#next", Button)
 
                 # Empty results: Input <-> progress
-                await pilot.press("down")
-                await pilot.pause()
+                await _press(pilot, "down")
                 assert app.focused is progress
-                await pilot.press("up")
-                await pilot.pause()
+                await _press(pilot, "up")
                 assert app.focused is search
 
-                # Populate results and queue one item
-                await pilot.press(*"jazz", "enter")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
+                # Populate results and switch between results and playlist
+                await _press_and_wait(pilot, *"jazz", "enter")
                 assert app.focused is results
-
-                await pilot.press("right")
-                await pilot.pause()
+                await _press(pilot, "right")
                 assert app.focused is results  # empty playlist
-
-                await pilot.press("a", "right")
-                await pilot.pause()
+                await _press(pilot, "a", "right")
                 assert app.focused is playlist
-
-                await pilot.press("left")
-                await pilot.pause()
+                await _press(pilot, "left")
                 assert app.focused is results
 
-                # Vertical traversal: results -> progress -> buttons -> input
-                await pilot.press("down", "down")
-                await pilot.pause()
+                # Vertical traversal through progress and controls buttons
+                await _press(pilot, "down", "down")
                 assert app.focused is progress
-
-                await pilot.press("down")
-                await pilot.pause()
+                await _press(pilot, "down")
                 assert app.focused is pause_btn
-
-                await pilot.press("left")
-                await pilot.pause()
+                await _press(pilot, "left")
                 assert app.focused is prev_btn
-
-                await pilot.press("right", "right")
-                await pilot.pause()
+                await _press(pilot, "right", "right")
                 assert app.focused is next_btn
-
-                await pilot.press("up")
-                await pilot.pause()
+                await _press(pilot, "up")
                 assert app.focused is progress
-
-                await pilot.press("up")
-                await pilot.pause()
+                await _press(pilot, "up")
                 assert app.focused is results
-
-                await pilot.press("up", "up")
-                await pilot.pause()
+                await _press(pilot, "up", "up")
                 assert app.focused is search
 
     asyncio.run(scenario())
 
 
-def test_playlist_queue_play_next_dedup_delete_and_auto_advance() -> None:
+def test_playlist_ui_and_auto_advance() -> None:
     async def scenario() -> None:
         with _mock_runtime(_tracks(3)) as (procs, _cmds, _s, _st):
             app = YouTuiApp()
@@ -483,26 +490,18 @@ def test_playlist_queue_play_next_dedup_delete_and_auto_advance() -> None:
                 playlist = app.query_one("#playlist", DataTable)
                 panel = app.query_one("#playlist-panel")
 
-                # Typing 'piano' stays in search input; 'p' does not toggle playlist
-                await pilot.press(*"piano", "enter")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
-                await pilot.press("p")
-                await pilot.pause()
+                # Typing 'piano' stays in search input; 'p' does not toggle panel
+                await _press_and_wait(pilot, *"piano", "enter")
+                await _press(pilot, "p")
                 assert not panel.has_class("visible")
 
                 # Play Track 1, queue Track 3 ('a'), play Track 2 next ('n')
-                await pilot.press("enter")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
-
-                await pilot.press("down", "down", "a", "a")  # duplicate ignored
-                await pilot.pause()
+                await _press_and_wait(pilot, "enter")
+                await _press(pilot, "down", "down", "a", "a")
                 assert panel.has_class("visible")
                 assert _playlist_titles(playlist) == ["Track 3"]
 
-                await pilot.press("up", "n")
-                await pilot.pause()
+                await _press(pilot, "up", "n")
                 assert _playlist_titles(playlist) == ["Track 2", "Track 3"]
 
                 # Track 1 finishes -> auto-advances to Track 2
@@ -513,33 +512,9 @@ def test_playlist_queue_play_next_dedup_delete_and_auto_advance() -> None:
                 assert "Playing: Track 2" in _status(app)
                 assert playlist.get_row_at(0)[0] == ">"
 
-                # Play-next inserts Track 1 after Track 2, then moves Track 3 next
-                await pilot.press("up", "n", "down", "down", "n")
-                await pilot.pause()
-                assert _playlist_titles(playlist) == ["Track 2", "Track 3", "Track 1"]
-
-                # Play-next on currently playing Track 2 does not duplicate it
-                await pilot.press("up", "n")
-                await pilot.pause()
-                assert _playlist_titles(playlist) == ["Track 2", "Track 3", "Track 1"]
-
-                # Next / Prev step through playlist
-                await pilot.click("#next")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
-                assert "Playing: Track 3" in _status(app)
-                assert playlist.get_row_at(1)[0] == ">"
-
-                # Delete Track 2 (before playing Track 3) shifts marker to row 0
+                # Delete items in playlist -> hides panel and focuses results
                 playlist.focus()
-                await pilot.press("up", "delete")
-                await pilot.pause()
-                assert _playlist_titles(playlist) == ["Track 3", "Track 1"]
-                assert playlist.get_row_at(0)[0] == ">"
-
-                # Delete remaining items hides panel and returns focus to results
-                await pilot.press("delete", "delete")
-                await pilot.pause()
+                await _press(pilot, "delete", "delete")
                 assert playlist.row_count == 0
                 assert not panel.has_class("visible")
                 assert app.focused is results

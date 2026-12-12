@@ -15,7 +15,9 @@ from textual.theme import Theme
 from textual.widgets import Button, DataTable, Footer, Input, ProgressBar, Static
 
 from youtui.player import AudioPlayer
+from youtui.playlist import Playlist
 from youtui.youtube import (
+    Video,
     format_duration,
     get_audio_stream,
     is_youtube_url,
@@ -78,6 +80,7 @@ class SearchIcon(Static):
 
 
 class YouTuiApp(App[None], inherit_bindings=False):
+    TITLE = "youtui"
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     Screen { background: $background; color: $foreground; }
@@ -162,11 +165,10 @@ class YouTuiApp(App[None], inherit_bindings=False):
     def __init__(self, initial: str | None = None) -> None:
         super().__init__()
         self.initial = initial
-        self.results: list[dict] = []
+        self.results: list[Video] = []
         self.results_index: int | None = None
-        self.playlist: list[dict] = []
-        self.playlist_index: int | None = None
-        self.current_video: dict | None = None
+        self.playlist = Playlist()
+        self.current_video: Video | None = None
         self.player = AudioPlayer()
 
     def compose(self) -> ComposeResult:
@@ -204,7 +206,7 @@ class YouTuiApp(App[None], inherit_bindings=False):
         if not self.initial:
             return
         if is_youtube_url(self.initial):
-            self._play({"url": self.initial})
+            self._play(Video(url=self.initial))
         else:
             search.value = self.initial
             self._search(self.initial)
@@ -221,28 +223,20 @@ class YouTuiApp(App[None], inherit_bindings=False):
     def action_queue_end(self) -> None:
         if not (video := self._selected_result()):
             return
-        if self._find_in_playlist(video["url"]) is not None:
-            self._set_status(f"Already in playlist: {video['title']}")
+        if not self.playlist.append(video):
+            self._set_status(f"Already in playlist: {video.title}")
             return
-        self.playlist.append(video)
         self._refresh_playlist()
-        self._set_status(f"Queued: {video['title']}")
+        self._set_status(f"Queued: {video.title}")
 
     def action_queue_next(self) -> None:
         if not (video := self._selected_result()):
             return
-        existing = self._find_in_playlist(video["url"])
-        if existing is not None:
-            if existing == self.playlist_index:
-                self._set_status(f"Already playing: {video['title']}")
-                return
-            self.playlist.pop(existing)
-            if self.playlist_index is not None and existing < self.playlist_index:
-                self.playlist_index -= 1
-        insert_at = 0 if self.playlist_index is None else self.playlist_index + 1
-        self.playlist.insert(insert_at, video)
+        if not self.playlist.insert_next(video):
+            self._set_status(f"Already playing: {video.title}")
+            return
         self._refresh_playlist()
-        self._set_status(f"Playing next: {video['title']}")
+        self._set_status(f"Playing next: {video.title}")
 
     def action_toggle_pause(self) -> None:
         if self.player.paused:
@@ -287,27 +281,21 @@ class YouTuiApp(App[None], inherit_bindings=False):
                 self._step_track(1)
 
     def _handle_key(self, key: str) -> bool:
-        search = self.query_one(Input)
-        results = self.query_one("#results", DataTable)
-        playlist = self.query_one("#playlist", DataTable)
-        progress = self.query_one("#progress", ProgressBar)
-        buttons = [
-            self.query_one("#prev", Button),
-            self.query_one("#pause", Button),
-            self.query_one("#next", Button),
-        ]
         focused = self.focused
-
-        if focused is search and key == "down":
-            (self._first_list() or progress).focus()
-            return True
+        if isinstance(focused, Input):
+            if key == "down":
+                (self._first_list() or self.query_one("#progress", ProgressBar)).focus()
+                return True
+            return False
 
         if isinstance(focused, DataTable):
+            results = self.query_one("#results", DataTable)
+            playlist = self.query_one("#playlist", DataTable)
             if key == "up" and focused.cursor_row == 0:
-                search.focus()
+                self.query_one(Input).focus()
                 return True
             if key == "down" and focused.cursor_row >= focused.row_count - 1:
-                progress.focus()
+                self.query_one("#progress", ProgressBar).focus()
                 return True
             if key == "right" and focused is results and playlist.row_count:
                 playlist.focus()
@@ -320,22 +308,29 @@ class YouTuiApp(App[None], inherit_bindings=False):
                 return True
             return False
 
-        if focused is progress:
+        if isinstance(focused, ProgressBar):
             if key == "up":
-                (self._first_list() or search).focus()
+                (self._first_list() or self.query_one(Input)).focus()
                 return True
             if key == "down":
-                buttons[1].focus()
+                self.query_one("#pause", Button).focus()
                 return True
             if key in {"left", "right"}:
                 self._seek(-SEEK_STEP if key == "left" else SEEK_STEP)
                 return True
             return False
 
-        if focused in buttons:
+        if isinstance(focused, Button):
+            buttons = [
+                self.query_one("#prev", Button),
+                self.query_one("#pause", Button),
+                self.query_one("#next", Button),
+            ]
+            if focused not in buttons:
+                return False
             idx = buttons.index(focused)
             if key == "up":
-                progress.focus()
+                self.query_one("#progress", ProgressBar).focus()
                 return True
             if key == "left" and idx > 0:
                 buttons[idx - 1].focus()
@@ -353,27 +348,15 @@ class YouTuiApp(App[None], inherit_bindings=False):
         playlist = self.query_one("#playlist", DataTable)
         return playlist if playlist.row_count else None
 
-    def _selected_result(self) -> dict | None:
+    def _selected_result(self) -> Video | None:
         table = self.query_one("#results", DataTable)
         if self.focused is table and 0 <= table.cursor_row < len(self.results):
             return self.results[table.cursor_row]
         return None
 
-    def _find_in_playlist(self, url: str) -> int | None:
-        return next(
-            (i for i, item in enumerate(self.playlist) if item["url"] == url),
-            None,
-        )
-
     def _remove_playlist_item(self, index: int) -> None:
-        if not (0 <= index < len(self.playlist)):
+        if not self.playlist.remove(index):
             return
-        self.playlist.pop(index)
-        if self.playlist_index is not None:
-            if index < self.playlist_index:
-                self.playlist_index -= 1
-            elif index == self.playlist_index:
-                self.playlist_index = None
         self._refresh_playlist()
         if self.playlist:
             self.query_one("#playlist", DataTable).move_cursor(
@@ -388,31 +371,31 @@ class YouTuiApp(App[None], inherit_bindings=False):
         table = self.query_one("#playlist", DataTable)
         table.clear()
         for idx, video in enumerate(self.playlist):
-            marker = ">" if idx == self.playlist_index else ""
-            table.add_row(marker, video["title"], format_duration(video["duration"]))
+            marker = ">" if idx == self.playlist.current_index else ""
+            table.add_row(marker, video.title, format_duration(video.duration))
 
     def _step_track(self, delta: int) -> None:
         if self.playlist:
-            items, current, play = (
-                self.playlist,
-                self.playlist_index,
-                self._play_playlist,
-            )
-        else:
-            items, current, play = self.results, self.results_index, self._play_result
-        if not items:
+            if (target := self.playlist.step(delta)) is not None:
+                self._play_playlist(target)
             return
-        if current is None:
+        if not self.results:
+            return
+        if self.results_index is None:
             if delta > 0:
-                play(0)
+                self._play_result(0)
             return
-        target = current + delta
-        if 0 <= target < len(items):
-            play(target)
+        target = self.results_index + delta
+        if 0 <= target < len(self.results):
+            self._play_result(target)
 
     def _replay_current(self) -> None:
         if self.playlist:
-            index = self.playlist_index if self.playlist_index is not None else 0
+            index = (
+                self.playlist.current_index
+                if self.playlist.current_index is not None
+                else 0
+            )
             if 0 <= index < len(self.playlist):
                 self._play_playlist(index)
         elif self.results:
@@ -428,13 +411,13 @@ class YouTuiApp(App[None], inherit_bindings=False):
 
     def _play_result(self, index: int) -> None:
         self.results_index = index
-        self.playlist_index = None
+        self.playlist.current_index = None
         self.query_one("#results", DataTable).move_cursor(row=index)
         self._refresh_playlist()
         self._play(self.results[index])
 
     def _play_playlist(self, index: int) -> None:
-        self.playlist_index = index
+        self.playlist.current_index = index
         self._refresh_playlist()
         self.query_one("#playlist", DataTable).move_cursor(row=index)
         self._play(self.playlist[index])
@@ -456,34 +439,25 @@ class YouTuiApp(App[None], inherit_bindings=False):
         self.results_index = None
         table.clear()
         for video in results:
-            table.add_row(
-                video["title"],
-                video["channel"],
-                format_duration(video["duration"]),
-            )
+            table.add_row(video.title, video.channel, format_duration(video.duration))
         if results:
             table.focus()
 
     @work(exclusive=True, group="play")
-    async def _play(self, video: dict) -> None:
+    async def _play(self, video: Video) -> None:
         self.current_video = video
-        initial_title = video.get("title") or video["url"]
-        initial_duration = video.get("duration")
+        initial_title = video.title or video.url
         self.player.stop()
         self.query_one("#pause", Button).label = "⏸"
-        self._render_progress(0.0, initial_duration)
+        self._render_progress(0.0, video.duration)
         self._set_status(f"Loading: {initial_title}...")
         try:
-            stream = await asyncio.to_thread(get_audio_stream, video["url"])
-            title = video.get("title") or stream.get("title") or video["url"]
-            duration = (
-                initial_duration
-                if initial_duration is not None
-                else stream.get("duration")
-            )
+            stream = await asyncio.to_thread(get_audio_stream, video.url)
+            title = video.title or stream.title or video.url
+            duration = video.duration if video.duration is not None else stream.duration
             self.player.play(
-                stream["url"],
-                headers=stream["headers"],
+                stream.url,
+                headers=stream.headers,
                 title=title,
                 duration=duration,
             )
@@ -504,11 +478,10 @@ class YouTuiApp(App[None], inherit_bindings=False):
             self._render_progress(target, self.player.duration)
 
     def _update_progress(self) -> None:
-        if self.player.process is None:
+        if not self.player.has_process:
             return
         if self.player.is_finished:
-            next_index = 0 if self.playlist_index is None else self.playlist_index + 1
-            if self.playlist and next_index < len(self.playlist):
+            if (next_index := self.playlist.next_index()) is not None:
                 self._play_playlist(next_index)
                 return
             elapsed = self.player.finish()
